@@ -27,6 +27,8 @@ class ForbiddenError extends Error {
 //   parentLookup    → payload[fk] points to parent; fetch parent row and read parent.band
 //
 // Optional:
+//   idType          → type of the reference in payload: 'int4' (default) or 'uuid'. It must match
+//                     the live column type of the FK (access.id is uuid, every other one int4).
 //   guardWhen(payload) → when present, only enforce the guard if it returns true; otherwise
 //                        pass through to Directus core permissions (e.g. song_notes only
 //                        needs a band check for band-visibility notes, not private ones).
@@ -48,7 +50,8 @@ const RULES = {
 
   // access_band_roles: a band role on a member's access row. Assigning roles is owner-only
   // (policy 5 updates and deletes them only in the owner's band), so the create must be too.
-  access_band_roles:         { level: 'owner',   parentLookup: { collection: 'access',   fk: 'access_id' } },
+  // access.id is a uuid (not int4), so the reference is checked as one.
+  access_band_roles:         { level: 'owner',   parentLookup: { collection: 'access',   fk: 'access_id' }, idType: 'uuid' },
 
   // bands_files: bands_id IS the target band
   bands_files:               { level: 'owner',   bandField: 'bands_id' },
@@ -74,7 +77,7 @@ function normalizeId(v) {
 
 const INT4_MAX = 2147483647;
 
-// The id / band columns are all Postgres int4. Only a plain integer — a number or a string of
+// The id / band columns are Postgres int4 (except access.id, a uuid: see toUuidId). Only a plain integer — a number or a string of
 // digits, in range — counts as an id; anything else is null, which guardCreate denies. Do not
 // loosen this to Number(): Postgres also reads " 5", "5 ", "+5" (and "0x5", "5_0") as integers, so
 // every spelling not recognised here must be refused, never passed on to the insert.
@@ -85,6 +88,18 @@ function toInt4Id(v) {
   const num = Number(n);
   return num >= 1 && num <= INT4_MAX ? num : null;
 }
+
+// Same rule for uuid columns: only the canonical lower-case form, which Directus generates and
+// returns, counts as an id. Postgres also reads upper case, no hyphens or braces as a uuid, so
+// those spellings are refused, never passed on to the insert.
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function toUuidId(v) {
+  const n = normalizeId(v);
+  return typeof n === 'string' && UUID_RE.test(n) ? n : null;
+}
+
+const ID_PARSERS = { int4: toInt4Id, uuid: toUuidId };
 
 // A junction can create its parent inline: { songs_id: { title, band } }. Without an `id` key
 // Directus always inserts a new parent, and that insert runs the parent's own create guard.
@@ -122,11 +137,11 @@ async function guardCreate(collection, payload, accountability, ctx) {
 
   // In a nested create Directus replaces the client's "+" placeholder with the real parent id
   // before this filter runs (PayloadService.processO2M), so a legitimate reference is always an
-  // integer id, { id } with one, or a new inline parent. Everything else is denied.
+  // id of the rule's idType, { id } with one, or a new inline parent. Everything else is denied.
   const ref = payload?.[rule.bandField ?? rule.parentLookup.fk];
   if (rule.parentLookup && isNewParent(ref)) return payload;
 
-  const refId = toInt4Id(ref);
+  const refId = ID_PARSERS[rule.idType ?? 'int4'](ref);
   if (refId == null) throw new ForbiddenError();
 
   let bandId = refId;
