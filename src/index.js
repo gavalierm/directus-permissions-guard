@@ -46,6 +46,10 @@ const RULES = {
   setlists_files:            { level: 'manager', parentLookup: { collection: 'setlists', fk: 'setlists_id' } },
   albums_songs:              { level: 'owner',   parentLookup: { collection: 'albums',   fk: 'albums_id' } },
 
+  // access_band_roles: a band role on a member's access row. Assigning roles is owner-only
+  // (policy 5 updates and deletes them only in the owner's band), so the create must be too.
+  access_band_roles:         { level: 'owner',   parentLookup: { collection: 'access',   fk: 'access_id' } },
+
   // bands_files: bands_id IS the target band
   bands_files:               { level: 'owner',   bandField: 'bands_id' },
 
