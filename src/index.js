@@ -30,8 +30,6 @@ class ForbiddenError extends Error {
 //   guardWhen(payload) → when present, only enforce the guard if it returns true; otherwise
 //                        pass through to Directus core permissions (e.g. song_notes only
 //                        needs a band check for band-visibility notes, not private ones).
-//   failClosed         → deny when the reference is not a plain integer id, instead of deferring
-//                        to core permissions as the nested-placeholder path does.
 const RULES = {
   // Parent collections — band FK on payload
   songs:     { level: 'manager', bandField: 'band' },
@@ -52,8 +50,8 @@ const RULES = {
   bands_files:               { level: 'owner',   bandField: 'bands_id' },
 
   // invitations: accepting one grants its role_type (up to owner) in the band, so only an owner
-  // may create it, and nothing passes unchecked.
-  invitations:               { level: 'owner',   bandField: 'band', failClosed: true },
+  // may create it.
+  invitations:               { level: 'owner',   bandField: 'band' },
 
   // song_notes: band-visibility notes require manager/owner of the parent song's band.
   // Private notes (visibility !== 'band') are self-scoped — pass through (see guardWhen).
@@ -72,29 +70,22 @@ function normalizeId(v) {
 
 const INT4_MAX = 2147483647;
 
-// The id / band columns are all Postgres int4. A payload can carry a numeric FK that overflows
-// int4 — a long digit string ("9999999999999999999") slips past the `/^\d+$/` nested-placeholder
-// check but then blows up the raw Knex lookup with "value out of range for type integer",
-// surfacing as an unexpected 500 (and an admin mail). An out-of-range or non-integer reference
-// can never match a real row, so coerce it to a valid int4 id or null; null then flows to a
-// clean 403 deny instead of a 500.
+// The id / band columns are all Postgres int4. Only a plain integer — a number or a string of
+// digits, in range — counts as an id; anything else is null, which guardCreate denies. Do not
+// loosen this to Number(): Postgres also reads " 5", "5 ", "+5" (and "0x5", "5_0") as integers, so
+// every spelling not recognised here must be refused, never passed on to the insert.
 function toInt4Id(v) {
   const n = normalizeId(v);
-  if (n == null) return null;
+  if (typeof n !== 'number' && typeof n !== 'string') return null;
+  if (!/^\d+$/.test(String(n))) return null;
   const num = Number(n);
-  if (!Number.isInteger(num) || num < 1 || num > INT4_MAX) return null;
-  return num;
+  return num >= 1 && num <= INT4_MAX ? num : null;
 }
 
-async function resolveBandId(payload, rule, database) {
-  if (rule.bandField) {
-    return toInt4Id(payload?.[rule.bandField]);
-  }
-  const { collection, fk } = rule.parentLookup;
-  const parentId = toInt4Id(payload?.[fk]);
-  if (parentId == null) return null;
-  const parent = await database(collection).where({ id: parentId }).select('band').first();
-  return parent?.band ?? null;
+// A junction can create its parent inline: { songs_id: { title, band } }. Without an `id` key
+// Directus always inserts a new parent, and that insert runs the parent's own create guard.
+function isNewParent(ref) {
+  return ref !== null && typeof ref === 'object' && !Array.isArray(ref) && !('id' in ref);
 }
 
 async function userHasAccess(userId, bandId, level, database) {
@@ -119,42 +110,31 @@ async function guardCreate(collection, payload, accountability, ctx) {
 
   const rule = RULES[collection];
 
-  // Nested create: the band/parent reference can be Directus's "+" placeholder (or otherwise
-  // non-numeric) when the referenced row is being created in the SAME request and has no id
-  // yet — e.g. a new song created with an author (parentLookup `songs_id`), or a new band
-  // created with a file (bandField `bands_id`). We cannot resolve access against a row that
-  // does not exist, and feeding "+" into the raw integer lookups below throws at Postgres
-  // ("invalid input syntax for type integer") → surfaces to the caller as a 500. Defer to
-  // Directus core permissions for these nested rows; where the parent collection has its own
-  // create guard it already authorized the band. Real (numeric) references fall through.
-  const nestedRef = normalizeId(rule.bandField ? payload?.[rule.bandField] : payload?.[rule.parentLookup.fk]);
-  const isIntegerRef = /^\d+$/.test(String(nestedRef));
-  if (rule.failClosed && (!isIntegerRef || typeof nestedRef === 'object')) {
-    throw new ForbiddenError();
-  }
-  if (nestedRef != null && !isIntegerRef) {
-    return payload;
-  }
-
   // Conditional rule: only a subset of payloads needs a band check (e.g. a private song_note
   // is self-scoped and requires no manager/owner). Defer the rest to core permissions.
   if (rule.guardWhen && !rule.guardWhen(payload)) {
     return payload;
   }
 
-  const bandId = await resolveBandId(payload, rule, ctx.database);
-  if (bandId == null) {
-    // A junction (parentLookup) rule resolves the band via a fresh DB read of the parent row.
-    // In a NESTED create — a song duplicated or created together with its authors/genres/albums/
-    // files/translation_authors — Directus 11.17 resolves the '+' placeholder to the real parent
-    // id, but that parent row is not yet committed, so this read finds nothing → band is null.
-    // The parent's OWN songs.items.create guard already authorized the band, and a genuinely
-    // bogus FK is rejected by Directus core's foreign-key constraint — so DEFER here instead of
-    // denying (throwing 403s legitimate owners/managers on every nested create, e.g. duplication).
-    // A bandField rule (band sits directly in the payload) with a null band is a real missing
-    // band → deny.
-    if (rule.parentLookup) return payload;
-    throw new ForbiddenError();
+  // In a nested create Directus replaces the client's "+" placeholder with the real parent id
+  // before this filter runs (PayloadService.processO2M), so a legitimate reference is always an
+  // integer id, { id } with one, or a new inline parent. Everything else is denied.
+  const ref = payload?.[rule.bandField ?? rule.parentLookup.fk];
+  if (rule.parentLookup && isNewParent(ref)) return payload;
+
+  const refId = toInt4Id(ref);
+  if (refId == null) throw new ForbiddenError();
+
+  let bandId = refId;
+  if (rule.parentLookup) {
+    const parent = await ctx.database(rule.parentLookup.collection).where({ id: refId }).select('band').first();
+    // In a nested create — a song duplicated or created together with its authors/genres/albums/
+    // files/translation_authors — the parent row is not yet committed, so this read finds nothing.
+    // The parent's OWN create guard already authorized the band, and a genuinely bogus FK is
+    // rejected by the foreign-key constraint — so DEFER here instead of denying (throwing 403s
+    // legitimate owners/managers on every nested create, e.g. duplication).
+    if (parent?.band == null) return payload;
+    bandId = parent.band;
   }
 
   const allowed = await userHasAccess(accountability.user, bandId, rule.level, ctx.database);
