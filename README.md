@@ -12,6 +12,7 @@ Blocking filter hook for Directus 11+ that enforces per-band access rules on `it
 | `songs_files`, `songs_authors`, `songs_genres`, `songs_translation_authors` | `manager` OR `owner` of the song's band |
 | `setlists_songs`, `setlist_participants`, `setlists_files` | `manager` OR `owner` of the setlist's band |
 | `albums_songs` | `owner` of the album's band |
+| `access_band_roles` | `owner` of the access row's band |
 
 Administrator role bypasses all checks.
 
