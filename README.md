@@ -20,7 +20,7 @@ Administrator role bypasses all checks.
 
 For parent collections (`songs`, `setlists`, `albums`, `invitations`), the target band is read directly from `payload.band`. For junction collections, the hook fetches the parent row to get its `band` FK. For `bands_files`, `payload.bands_id` IS the target band.
 
-The band or parent reference must be an integer id (`5`, `"5"`) or `{ id }` with one. Anything else, including a missing reference, `" 5"` or `"+"`, is denied with 403: Postgres would read some of those as a valid id. The one exception is a junction that creates its parent inline (an object without an `id` key), where the parent's own rule applies. Nested creates are not affected: Directus fills in the real parent id before the filter runs.
+The band or parent reference must be an id of the column's type, or `{ id }` with one: an integer id (`5`, `"5"`) for every rule except `access_band_roles`, whose `access_id` is a uuid (`access.id`), accepted only in canonical lower-case form. Anything else, including a missing reference, `" 5"` or `"+"`, is denied with 403: Postgres would read some of those as a valid id. The one exception is a junction that creates its parent inline (an object without an `id` key), where the parent's own rule applies. Nested creates are not affected: Directus fills in the real parent id before the filter runs.
 
 ## Build
 
