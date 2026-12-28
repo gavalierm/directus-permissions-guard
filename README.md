@@ -8,6 +8,7 @@ Blocking filter hook for Directus 11+ that enforces per-band access rules on `it
 |------------|-------------------------------|
 | `songs`, `setlists` | `manager` OR `owner` |
 | `albums`, `bands_files` | `owner` only |
+| `invitations` | `owner` only; a `band` that is not an integer id (or `{ id }` with one) is denied |
 | `songs_files`, `songs_authors`, `songs_genres`, `songs_translation_authors` | `manager` OR `owner` of the song's band |
 | `setlists_songs`, `setlist_participants`, `setlists_files` | `manager` OR `owner` of the setlist's band |
 | `albums_songs` | `owner` of the album's band |
@@ -16,7 +17,7 @@ Administrator role bypasses all checks.
 
 ## Band resolution
 
-For parent collections (`songs`, `setlists`, `albums`), the target band is read directly from `payload.band`. For junction collections, the hook fetches the parent row to get its `band` FK. For `bands_files`, `payload.bands_id` IS the target band.
+For parent collections (`songs`, `setlists`, `albums`, `invitations`), the target band is read directly from `payload.band`. For junction collections, the hook fetches the parent row to get its `band` FK. For `bands_files`, `payload.bands_id` IS the target band.
 
 ## Build
 

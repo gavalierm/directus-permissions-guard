@@ -30,6 +30,8 @@ class ForbiddenError extends Error {
 //   guardWhen(payload) → when present, only enforce the guard if it returns true; otherwise
 //                        pass through to Directus core permissions (e.g. song_notes only
 //                        needs a band check for band-visibility notes, not private ones).
+//   failClosed         → deny when the reference is not a plain integer id, instead of deferring
+//                        to core permissions as the nested-placeholder path does.
 const RULES = {
   // Parent collections — band FK on payload
   songs:     { level: 'manager', bandField: 'band' },
@@ -48,6 +50,10 @@ const RULES = {
 
   // bands_files: bands_id IS the target band
   bands_files:               { level: 'owner',   bandField: 'bands_id' },
+
+  // invitations: accepting one grants its role_type (up to owner) in the band, so only an owner
+  // may create it, and nothing passes unchecked.
+  invitations:               { level: 'owner',   bandField: 'band', failClosed: true },
 
   // song_notes: band-visibility notes require manager/owner of the parent song's band.
   // Private notes (visibility !== 'band') are self-scoped — pass through (see guardWhen).
@@ -122,7 +128,11 @@ async function guardCreate(collection, payload, accountability, ctx) {
   // Directus core permissions for these nested rows; where the parent collection has its own
   // create guard it already authorized the band. Real (numeric) references fall through.
   const nestedRef = normalizeId(rule.bandField ? payload?.[rule.bandField] : payload?.[rule.parentLookup.fk]);
-  if (nestedRef != null && !/^\d+$/.test(String(nestedRef))) {
+  const isIntegerRef = /^\d+$/.test(String(nestedRef));
+  if (rule.failClosed && (!isIntegerRef || typeof nestedRef === 'object')) {
+    throw new ForbiddenError();
+  }
+  if (nestedRef != null && !isIntegerRef) {
     return payload;
   }
 
