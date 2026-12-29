@@ -167,6 +167,56 @@ async function guardCreate(collection, payload, accountability, ctx) {
   return payload;
 }
 
+// Updates that would let a user reach what the create guard forbids. song_notes: switching an
+// own private note to visibility 'band' shares it with the band, which is the same as creating a
+// band note, so only a manager or owner of the band of the note's song may do it (spevnik-18).
+// Policy 3 lets the author update visibility of an own private note; without this a member
+// could create a private note and switch it to 'band' (PR spevnik#16).
+const UPDATE_RULES = {
+  song_notes: { level: 'manager', parent: { collection: 'songs', fk: 'song' }, guardWhen: (p) => p?.visibility === 'band' },
+};
+
+const BAND_NOTE_MESSAGE = 'Poznámku pre členov kapely môže zdieľať iba správca alebo vlastník kapely.';
+
+async function guardUpdate(collection, payload, keys, accountability, ctx) {
+  if (accountability?.admin === true) return payload;
+  const rule = UPDATE_RULES[collection];
+  if (!rule.guardWhen(payload)) return payload;
+  if (!accountability?.user) throw new ForbiddenError(BAND_NOTE_MESSAGE);
+
+  const fk = rule.parent.fk;
+  const parentIds = new Set();
+  // The song in the payload, if any (the update permission has no song field, so core refuses it
+  // anyway; checked here too, so the guard does not depend on that).
+  if (payload[fk] !== undefined) {
+    const id = toInt4Id(payload[fk]);
+    if (id == null) throw new ForbiddenError(BAND_NOTE_MESSAGE);
+    parentIds.add(id);
+  }
+  const list = Array.isArray(keys) ? keys : keys == null ? [] : [keys];
+  if (list.length) {
+    const rows = await ctx.database(collection).whereIn('id', list).select('id', fk);
+    for (const row of rows) {
+      if (payload[fk] !== undefined) continue;
+      const id = toInt4Id(row[fk]);
+      if (id == null) throw new ForbiddenError(BAND_NOTE_MESSAGE);
+      parentIds.add(id);
+    }
+  }
+
+  for (const parentId of parentIds) {
+    const parent = await ctx.database(rule.parent.collection).where({ id: parentId }).select('band').first();
+    if (parent?.band == null) throw new ForbiddenError(BAND_NOTE_MESSAGE);
+    if (!(await userHasAccess(accountability.user, parent.band, rule.level, ctx.database))) {
+      ctx.logger.debug(
+        `[permissions-guard] blocked ${collection}.update user=${accountability.user} band=${parent.band} required=${rule.level}`
+      );
+      throw new ForbiddenError(BAND_NOTE_MESSAGE);
+    }
+  }
+  return payload;
+}
+
 export default ({ filter }, context) => {
   const { services, database, getSchema, logger, env } = context;
   const ctx = { services, database, getSchema, logger, env };
@@ -183,6 +233,23 @@ export default ({ filter }, context) => {
         // so Directus still surfaces the error to the caller (do not swallow —
         // the CREATE must fail safe, never let an unverified payload through).
         await notifyAdmins(ctx, `permissions-guard:${collection}`, err, {
+          collection,
+          user: accountability?.user,
+          admin: accountability?.admin === true,
+          payloadKeys: payload && typeof payload === 'object' ? Object.keys(payload) : null,
+        });
+        throw err;
+      }
+    });
+  }
+
+  for (const collection of Object.keys(UPDATE_RULES)) {
+    filter(`${collection}.items.update`, async (payload, meta, { accountability }) => {
+      try {
+        return await guardUpdate(collection, payload, meta?.keys, accountability, ctx);
+      } catch (err) {
+        if (err instanceof ForbiddenError) throw err;
+        await notifyAdmins(ctx, `permissions-guard:${collection}.update`, err, {
           collection,
           user: accountability?.user,
           admin: accountability?.admin === true,

@@ -1,6 +1,6 @@
 # directus-permissions-guard
 
-Blocking filter hook for Directus 11+ that enforces per-band access rules on `items.create` across content collections. Uses `@directus/errors.ForbiddenError` for clean HTTP 403 responses.
+Blocking filter hook for Directus 11+ that enforces per-band access rules on `items.create` across content collections (and on sharing a song note with the band through `items.update`). Uses `@directus/errors.ForbiddenError` for clean HTTP 403 responses.
 
 ## Rules
 
@@ -13,6 +13,9 @@ Blocking filter hook for Directus 11+ that enforces per-band access rules on `it
 | `setlists_songs`, `setlist_participants`, `setlists_files` | `manager` OR `owner` of the setlist's band |
 | `albums_songs` | `owner` of the album's band |
 | `access_band_roles` | `owner` of the access row's band |
+| `song_notes` with `visibility: 'band'` | `manager` OR `owner` of the song's band |
+
+`items.update` is guarded for one case: `song_notes` with `visibility: 'band'` in the payload. Sharing a note with the band (also switching an own private note to `band`) needs `manager` OR `owner` of the band of the note's song, the same as creating a band note. Other updates pass through to Directus permissions.
 
 Administrator role bypasses all checks.
 
