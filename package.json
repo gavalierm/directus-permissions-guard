@@ -1,6 +1,6 @@
 {
   "name": "directus-hook-permissions-guard",
-  "version": "1.0.12",
+  "version": "1.0.13",
   "description": "Enforces manager/owner band access on CREATE for songs/setlists/albums/bands junctions, invitations, band roles of members (access_band_roles) and band-visibility song_notes (create, and an update that switches a note to band visibility). Returns 403 Forbidden for unauthorized users; admin bypass.",
   "type": "module",
   "directus:extension": {

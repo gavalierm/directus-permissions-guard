@@ -176,6 +176,50 @@ const UPDATE_RULES = {
   song_notes: { level: 'manager', parent: { collection: 'songs', fk: 'song' }, guardWhen: (p) => p?.visibility === 'band' },
 };
 
+// Moving an item to another band by updating its band (spevnik-31): the target band needs the same level as a create there.
+// The update permission lets a manager (albums: owner) edit only items of his band, and its validation limits band to bands
+// the user has an access row in; this adds the level in the target band. The band in the payload is checked whether or not
+// it changes: an import with id and the same band passes, because the user has the level in his own band.
+const BAND_MOVE_RULES = {
+  songs:    { level: 'manager' },
+  setlists: { level: 'manager' },
+  albums:   { level: 'owner' },
+};
+
+const BAND_MOVE_MESSAGE = 'Presunúť do inej kapely môžeš iba do kapely, kde máš rovnaké oprávnenie (správca alebo vlastník).';
+
+async function guardBandMove(collection, payload, accountability, ctx) {
+  if (accountability?.admin === true) return payload;
+  if (!payload || typeof payload !== 'object' || payload.band === undefined) return payload;
+  if (!accountability?.user) throw new ForbiddenError(BAND_MOVE_MESSAGE);
+  const bandId = toInt4Id(payload.band);
+  if (bandId == null) throw new ForbiddenError(BAND_MOVE_MESSAGE);
+  if (!(await userHasAccess(accountability.user, bandId, BAND_MOVE_RULES[collection].level, ctx.database))) {
+    ctx.logger.debug(`[permissions-guard] blocked ${collection}.update band=${bandId} user=${accountability.user}`);
+    throw new ForbiddenError(BAND_MOVE_MESSAGE);
+  }
+  return payload;
+}
+
+// An own id on create (spevnik-31): after an insert with an explicit id Directus sets the Postgres sequence to the largest
+// id, so an id near 2147483647 blocks every later create in that collection. Permissions do not list id in create fields;
+// this refuses it for every collection with an auto-increment key, also for collections added later and for directus_presets,
+// whose create permission is built into Directus (app access) and cannot be changed. Admin and internal calls (no
+// accountability) pass. A related item given by id in a nested write ({ authors_id: { id: 5 } }) is not a create when it exists.
+const OWN_ID_MESSAGE = 'Vlastné id pri vytvorení nie je povolené, id pridelí databáza.';
+
+async function guardOwnId(collection, payload, accountability, ctx) {
+  if (!accountability || accountability.admin === true) return payload;
+  if (!payload || typeof payload !== 'object') return payload;
+  const schema = await ctx.getSchema();
+  const info = schema.collections[collection];
+  const pk = info?.primary;
+  if (!pk || payload[pk] === undefined || payload[pk] === null) return payload;
+  if (info.fields[pk]?.defaultValue !== 'AUTO_INCREMENT') return payload;
+  ctx.logger.debug(`[permissions-guard] blocked own id in ${collection}.create user=${accountability.user}`);
+  throw new ForbiddenError(OWN_ID_MESSAGE);
+}
+
 const BAND_NOTE_MESSAGE = 'Poznámku pre členov kapely môže zdieľať iba správca alebo vlastník kapely.';
 
 async function guardUpdate(collection, payload, keys, accountability, ctx) {
@@ -242,6 +286,44 @@ export default ({ filter }, context) => {
       }
     });
   }
+
+  // Unexpected errors (DB, bug) mail the admins and still fail the write, as in the create guard.
+  const failSafe = async (label, collection, payload, accountability, err) => {
+    if (err instanceof ForbiddenError) throw err;
+    await notifyAdmins(ctx, `permissions-guard:${label}`, err, {
+      collection,
+      user: accountability?.user,
+      admin: accountability?.admin === true,
+      payloadKeys: payload && typeof payload === 'object' ? Object.keys(payload) : null,
+    });
+    throw err;
+  };
+
+  for (const collection of Object.keys(BAND_MOVE_RULES)) {
+    filter(`${collection}.items.update`, async (payload, _meta, { accountability }) => {
+      try {
+        return await guardBandMove(collection, payload, accountability, ctx);
+      } catch (err) {
+        return failSafe(`${collection}.update.band`, collection, payload, accountability, err);
+      }
+    });
+  }
+
+  // every user collection (items.create carries the collection in meta) and the presets of the Data Studio
+  filter('items.create', async (payload, meta, { accountability }) => {
+    try {
+      return await guardOwnId(meta?.collection, payload, accountability, ctx);
+    } catch (err) {
+      return failSafe(`${meta?.collection}.create.id`, meta?.collection, payload, accountability, err);
+    }
+  });
+  filter('presets.create', async (payload, _meta, { accountability }) => {
+    try {
+      return await guardOwnId('directus_presets', payload, accountability, ctx);
+    } catch (err) {
+      return failSafe('directus_presets.create.id', 'directus_presets', payload, accountability, err);
+    }
+  });
 
   for (const collection of Object.keys(UPDATE_RULES)) {
     filter(`${collection}.items.update`, async (payload, meta, { accountability }) => {
