@@ -15,7 +15,14 @@ Blocking filter hook for Directus 11+ that enforces per-band access rules on `it
 | `access_band_roles` | `owner` of the access row's band |
 | `song_notes` with `visibility: 'band'` | `manager` OR `owner` of the song's band |
 
-`items.update` is guarded for one case: `song_notes` with `visibility: 'band'` in the payload. Sharing a note with the band (also switching an own private note to `band`) needs `manager` OR `owner` of the band of the note's song, the same as creating a band note. Other updates pass through to Directus permissions.
+`items.update` is guarded in two cases:
+
+- `song_notes` with `visibility: 'band'` in the payload. Sharing a note with the band (also switching an own private note to `band`) needs `manager` OR `owner` of the band of the note's song, the same as creating a band note.
+- `band` in the payload of `songs`, `setlists` (`manager` OR `owner` of the target band) and `albums` (`owner` of the target band), since 1.0.13. Moving an item to another band needs the same level there as creating it. The same band passes (an import with `id` and the band updates an existing song). The Directus permission limits `band` to bands with an access row of the user (validation); this adds the level.
+
+Other updates pass through to Directus permissions.
+
+`items.create` of every collection and `presets.create` (Data Studio presets) refuse an own primary key when the key is auto-increment (`AUTO_INCREMENT` in the schema), since 1.0.13. After an insert with an explicit id Directus sets the Postgres sequence to the largest id, so an id near 2147483647 would block every later create in that collection. A related item given by an existing id in a nested write is no create. Admin and internal calls without accountability pass.
 
 Administrator role bypasses all checks.
 
