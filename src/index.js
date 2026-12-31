@@ -261,9 +261,90 @@ async function guardUpdate(collection, payload, keys, accountability, ctx) {
   return payload;
 }
 
+// Location of a file on the disk (spevnik-34): directus_files.filename_disk and storage. A user who may update a file record
+// could set filename_disk to any path. Directus then moves the file there, and on a later delete or rename it deletes every
+// file on the disk whose name starts with the same prefix, so a member could wipe the files of other bands (tested on the test
+// Directus: an own file renamed to "<id of a foreign file>.x" and deleted took the foreign file with it). The update
+// permissions must keep both fields, because replacing a file (PATCH /files/:id multipart, "Replace File" in the Data Studio)
+// writes them from the existing record. So the guard refuses a location the client sends:
+// - JSON create and update (files.create, files.update filters): a value other than the current one;
+// - an upload, a replacement or an import from a URL (FilesService.uploadOne): any filename_disk or storage in the form data.
+//   These writes run with emitEvents false, so no filter sees them; the guard wraps uploadOne of the FilesService class that
+//   the files controller uses. The location Directus sets itself (default storage, "<id>.<ext>", the existing record on a
+//   replacement) is added inside uploadOne, after the check.
+// Admin and internal calls (no accountability) pass.
+const LOCATION_FIELDS = ['filename_disk', 'storage'];
+const FILE_LOCATION_MESSAGE = 'Umiestnenie súboru na disku (filename_disk, storage) môže meniť iba administrátor.';
+const UPLOAD_ORIGINAL = Symbol.for('spevnik.permissions-guard.FilesService.uploadOne');
+
+const locationKeys = (data) => (data && typeof data === 'object' ? LOCATION_FIELDS.filter((f) => Object.prototype.hasOwnProperty.call(data, f)) : []);
+const isUser = (accountability) => !!accountability && accountability.admin !== true;
+
+async function guardFileLocationCreate(payload, accountability) {
+  if (!isUser(accountability)) return payload;
+  if (locationKeys(payload).length) throw new ForbiddenError(FILE_LOCATION_MESSAGE);
+  return payload;
+}
+
+async function guardFileLocationUpdate(payload, keys, accountability, ctx) {
+  if (!isUser(accountability)) return payload;
+  const fields = locationKeys(payload);
+  if (!fields.length) return payload;
+  const list = [...new Set(Array.isArray(keys) ? keys : keys == null ? [] : [keys])];
+  if (!list.length) throw new ForbiddenError(FILE_LOCATION_MESSAGE);
+  const rows = await ctx.database('directus_files').whereIn('id', list).select('id', ...fields);
+  if (rows.length !== list.length) throw new ForbiddenError(FILE_LOCATION_MESSAGE);
+  for (const row of rows) {
+    for (const f of fields) {
+      if (payload[f] !== row[f]) {
+        ctx.logger.debug(`[permissions-guard] blocked files.update ${f} file=${row.id} user=${accountability.user}`);
+        throw new ForbiddenError(FILE_LOCATION_MESSAGE);
+      }
+    }
+  }
+  return payload;
+}
+
+// Wraps FilesService.prototype.uploadOne once per process; a reload of the extension wraps the original again, not the wrapper.
+function guardFileUploads(ctx) {
+  const proto = ctx.services?.FilesService?.prototype;
+  if (!proto || typeof (proto[UPLOAD_ORIGINAL] ?? proto.uploadOne) !== 'function') {
+    ctx.logger.error('[permissions-guard] FilesService.uploadOne not found: uploads are not guarded (filename_disk, storage)');
+    return false;
+  }
+  if (!proto[UPLOAD_ORIGINAL]) proto[UPLOAD_ORIGINAL] = proto.uploadOne;
+  const original = proto[UPLOAD_ORIGINAL];
+  proto.uploadOne = async function guardedUploadOne(stream, data, primaryKey, opts) {
+    if (isUser(this.accountability) && locationKeys(data).length) {
+      ctx.logger.debug(`[permissions-guard] blocked upload with ${locationKeys(data).join(',')} file=${primaryKey ?? 'new'} user=${this.accountability.user}`);
+      throw new ForbiddenError(FILE_LOCATION_MESSAGE);
+    }
+    return original.call(this, stream, data, primaryKey, opts);
+  };
+  return true;
+}
+
 export default ({ filter }, context) => {
   const { services, database, getSchema, logger, env } = context;
   const ctx = { services, database, getSchema, logger, env };
+
+  if (!guardFileUploads(ctx)) {
+    notifyAdmins(ctx, 'permissions-guard:files.upload', new Error('FilesService.uploadOne not found'), { collection: 'directus_files' }).catch(() => {});
+  }
+  filter('files.create', async (payload, _meta, { accountability }) => {
+    try {
+      return await guardFileLocationCreate(payload, accountability);
+    } catch (err) {
+      return failSafe('directus_files.create.location', 'directus_files', payload, accountability, err);
+    }
+  });
+  filter('files.update', async (payload, meta, { accountability }) => {
+    try {
+      return await guardFileLocationUpdate(payload, meta?.keys, accountability, ctx);
+    } catch (err) {
+      return failSafe('directus_files.update.location', 'directus_files', payload, accountability, err);
+    }
+  });
 
   for (const collection of Object.keys(RULES)) {
     filter(`${collection}.items.create`, async (payload, _meta, { accountability }) => {

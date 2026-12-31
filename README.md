@@ -1,6 +1,6 @@
 # directus-permissions-guard
 
-Blocking filter hook for Directus 11+ that enforces per-band access rules on `items.create` across content collections (and on sharing a song note with the band through `items.update`). Uses `@directus/errors.ForbiddenError` for clean HTTP 403 responses.
+Blocking filter hook for Directus 11+ that enforces per-band access rules on `items.create` across content collections (and on sharing a song note with the band through `items.update`), and keeps the disk location of files out of reach of non-admins. Uses `@directus/errors.ForbiddenError` for clean HTTP 403 responses.
 
 ## Rules
 
@@ -24,7 +24,20 @@ Other updates pass through to Directus permissions.
 
 `items.create` of every collection and `presets.create` (Data Studio presets) refuse an own primary key when the key is auto-increment (`AUTO_INCREMENT` in the schema), since 1.0.13. After an insert with an explicit id Directus sets the Postgres sequence to the largest id, so an id near 2147483647 would block every later create in that collection. A related item given by an existing id in a nested write is no create. Admin and internal calls without accountability pass.
 
-Administrator role bypasses all checks.
+File location (`directus_files.filename_disk` and `storage`), since 1.0.14 (spevnik-34). A user who may update a file could set
+`filename_disk` to any path: Directus moves the file there, and a later delete or rename deletes every file on the disk whose
+name starts with the same prefix (an own file renamed to `<id of a foreign file>.x` and deleted took the foreign file with it).
+Replacing a file (`PATCH /files/:id` multipart, "Replace File" in the Data Studio) writes both fields from the existing record,
+so the update permissions keep them and the guard refuses what the client sends:
+
+- `files.create` and `files.update` (JSON): `filename_disk` or `storage` in the payload is refused on create, and on update
+  unless it equals the current value of every updated file;
+- uploads, replacements and imports from a URL (`FilesService.uploadOne`, which writes with `emitEvents: false`, so no filter
+  sees it): any `filename_disk` or `storage` in the form data is refused. The guard wraps `uploadOne` of the `FilesService`
+  class from the extension context, the same class the files controller uses (checked in `@directus/api` 43.0.0, Directus
+  12.8.0). If the class or method is missing after a Directus upgrade, the guard logs an error and mails the admins.
+
+Administrator role bypasses all checks. Internal calls without accountability pass.
 
 ## Band resolution
 
